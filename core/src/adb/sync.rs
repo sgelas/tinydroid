@@ -71,8 +71,8 @@ async fn send(cx: &Cx, spec: &str, rx: &Pipe) -> Option<Vec<u8>> {
     let mut err = None;
     let link = mode & 0o170000 == 0o120000;
     if let Some((d, _)) = p.rsplit_once('/') { if let Err(e) = mkdirs(cx, d) { err = Some(format!("secure_mkdirs() failed: {}", strerror(e))); } }
-    let mut f = None;
-    if err.is_none() && !link { match File::open(cx, p, 0o1102, mode & 0o777) { Ok(x) => f = Some(x), Err(e) => err = Some(format!("couldn't create file: {}", strerror(e))) } }
+    let (mut f, mut half) = (None, None);
+    if err.is_none() && !link { match File::open(cx, p, 0o1102, mode & 0o777) { Ok(x) => { f = Some(x); /* (not /dev/null) */ if stat(cx, p, true).is_ok_and(|s| s.mode & 0o170000 == 0o100000) { half = Some(Half::new(cx, p, false)); } } Err(e) => err = Some(format!("couldn't create file: {}", strerror(e))) } }
     if link { err = Some("Tinydroid's storage has no links".into()); }
     let mut at = 0u64;
     loop {
@@ -81,6 +81,7 @@ async fn send(cx: &Cx, spec: &str, rx: &Pipe) -> Option<Vec<u8>> {
         if &h[..4] == b"DONE" {
             if let Some(e) = err { return Some(fail(&e)); }
             drop(f);
+            half.map(Half::whole);
             let _ = cx.vm().ext.files.fs.set_mtime(p, n as i64 * 1000);
             return Some(msg(b"OKAY", &[0]));
         }

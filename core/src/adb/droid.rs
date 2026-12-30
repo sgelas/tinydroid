@@ -545,6 +545,7 @@ async fn take(cx: &Cx, from: &Io, size: Option<u64>) -> Result<String, String> {
     let _ = cx.system(|_| mkdirs(cx, "/data/app"));
     let t = format!("/data/app/.in{}", cx.vm().host.now());
     let f = cx.system(|_| File::open(cx, &t, 0o1102, 0o644)).map_err(|e| format!("INSTALL_FAILED_INTERNAL_ERROR: {}", strerror(e)))?;
+    let half = Half::new(cx, &t, true);
     let mut at = 0u64;
     let mut bad = None;
     while size.map_or(true, |s| at < s) {
@@ -556,7 +557,20 @@ async fn take(cx: &Cx, from: &Io, size: Option<u64>) -> Result<String, String> {
     }
     f.close();
     if size.map_or(at == 0, |s| at < s) { bad = Some("INSTALL_FAILED_INVALID_APK: the file came only in part".into()); }
-    match bad { Some(e) => { let _ = cx.system(|vm| vm.ext.files.fs.remove(&t, None)); Err(e) } None => Ok(t) }
+    match bad { Some(e) => Err(e), None => Ok(half.whole()) }
+}
+/// Is this a name that `take` or `session` has given?
+fn ours(n: &str) -> bool { n.strip_prefix(".in").map(|n| n.strip_suffix('d').unwrap_or(n)).is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())) }
+/// What is left of installations that never came to an end: of a session that nobody has committed, or because this process was killed. No session goes on in
+/// another process, so there is nobody who still wants it.
+pub fn sweep(vm: &mut Vm) {
+    let fs = &mut vm.ext.files.fs;
+    for n in fs.list("/data/app").unwrap_or_default().iter().filter(|n| ours(n)) {
+        let p = format!("/data/app/{n}");
+        if fs.remove(&p, Some(false)).is_ok() { continue; }
+        for k in fs.list(&p).unwrap_or_default() { let _ = fs.remove(&format!("{p}/{k}"), Some(false)); }
+        let _ = fs.remove(&p, Some(true));
+    }
 }
 async fn finish(cx: &Cx, t: &str, o: &[String], fd: &Fds) -> i32 {
     let (c, x, e) = cx.java(&[&["pm".to_string(), "install-file".into(), t.into()], o].concat()).await;
@@ -591,4 +605,13 @@ async fn session(cx: &Cx, sh: &Sh, a: &[String], fd: &Fds) -> i32 {
     };
     cx.system(|vm| for t in f { let _ = vm.ext.files.fs.remove(&t, None); });
     r
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn what_may_be_swept_away() {
+        for n in [".in3503674041", ".in7d"] { assert!(super::ours(n), "{n}"); }
+        // (the second one is a file on its way through the page of --serve)
+        for n in [".in", ".inkscape.apk.part", ".ind", ".in7x", "in7", "a.b-1"] { assert!(!super::ours(n), "{n}"); }
+    }
 }

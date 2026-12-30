@@ -57,7 +57,7 @@ impl Adb {
             let d = self.pump(m);
             if d > 0 { self.sleep(d.min(10_000_000)); }
         }
-        for (s, c) in &mut self.c { c.cut(); let e = std::time::Instant::now(); while !c.out.is_empty() && !c.dead && e.elapsed().as_millis() < 200 { if !send(raw(s), c) { sock::wait(&[(raw(s), true)], 5_000_000); } } }
+        for (s, c) in &mut self.c { c.cut(m); let e = std::time::Instant::now(); while !c.out.is_empty() && !c.dead && e.elapsed().as_millis() < 200 { if !send(raw(s), c) { sock::wait(&[(raw(s), true)], 5_000_000); } } }
     }
     /// Descriptors for `resume`, which go through the change to another app. Who cannot go along hears so now: this process
     /// may live on for a while (Windows).
@@ -78,4 +78,4 @@ fn send(h: Sock, c: &mut Conn) -> bool {
     if n == c.out.len() { if c.out.capacity() > 32 << 10 { c.out = vec![]; } else { c.out.clear(); } } else { c.out.drain(..n); }
     n > 0
 }
-pub fn on(m: &mut Machine) { m.vm.ext.adb = Some(Box::new(Side::default())); }
+pub fn on(m: &mut Machine) { m.vm.ext.adb = Some(Box::new(Side::default())); tinydroid_core::adb::droid::sweep(&mut m.vm); }

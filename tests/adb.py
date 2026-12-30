@@ -385,7 +385,41 @@ def tools(d):
     r = subprocess.run(['bash', f'{HERE}/tests/bagian/build.sh', f'{d.dir}/parts'], capture_output=True, text=True); S = f'{d.dir}/parts/'; d.says('install-multiple', 0, '^Success$', 'install-multiple', *(S + x for x in ('base.apk', 'config.arm64_v8a.apk', 'config.in.apk'))); d.says('one more part', 0, '^Success$', 'install-multiple', '-p', 'id.tinydroid.bagian', S + 'fitur.apk'); d.eq('all of them are there', len(d.out('pm path id.tinydroid.bagian').split('\n')), 4)
     d.says('uninstall', 0, r'\ASuccess\Z', 'uninstall', 'id.tinydroid.bagian'); d.says('uninstall again', 1, '^Failure \\[DELETE_FAILED_INTERNAL_ERROR\\]$', 'uninstall', 'id.tinydroid.bagian')
 
-PARTS = (hands, scripts, instrument, shell, installer, pictures, network, tools)
+def halfway(d):
+    """What is left of a file that never came whole: nothing, as on a phone"""
+    app = f'{d.dir}/data/data/app'; there = lambda: sorted(n for n in os.listdir(app) if n.startswith('.in')); size = lambda f: d.out(f'stat -c %s {f} 2>&1')
+    @contextlib.contextmanager
+    def begun(name, b):
+        """A service that gets this much, and then the other side is gone"""
+        with socket.create_connection(('127.0.0.1', int(d.env['ANDROID_ADB_SERVER_PORT'])), 20) as s:
+            for m in (b'host:transport:' + d.name.encode(), name): s.sendall(b'%04x' % len(m) + m); assert s.recv(4) == b'OKAY'
+            s.sendall(b); yield
+    def push(f, n=5): t = f'{f},33188'.encode(); return b'SEND' + struct.pack('<I', len(t)) + t + (b'DATA' + struct.pack('<I', 60000) + b'x' * 60000) * n
+    F = '/data/local/tmp/half'; gone = lambda f: d.until(lambda: 'No such file' in size(f), 5)
+    with begun(b'sync:', push(F)): d.ok('push: it has begun', d.until(lambda: size(F) == '300000'), size(F))
+    d.ok('push, cut off: nothing is left', gone(F), size(F))
+    with begun(b'sync:', push(F)): d.until(lambda: size(F) == '300000')
+    with begun(b'sync:', push(F, 2) + b'DONE' + struct.pack('<I', 1600000000)): d.ok('push, cut off, and again at once: the second one stays', d.until(lambda: size(F) == '120000'), size(F))
+    time.sleep(.5); d.eq('and goes on to be there', size(F), '120000')
+    with begun(b'sync:', push('/dev/null')): time.sleep(.5)
+    d.eq('push to /dev/null, cut off: it is still there', d.out('echo x > /dev/null; ls /dev/null'), '/dev/null')
+    with begun(b'exec:cmd package install -S 1000000', b'x' * 300000): d.ok('install: it has begun', d.until(there))
+    d.ok('install, cut off: nothing is left', d.until(lambda: not there(), 5), there())
+    with begun(b'sync:', push(F + '2')), begun(b'exec:cmd package install -S 1000000', b'x' * 300000):
+        d.ok('both have begun', d.until(lambda: there() and size(F + '2') == '300000'))
+        d.a('disconnect', d.name, dev=False); d.ok('install, without a connection: nothing is left', d.until(lambda: not there(), 5), there())
+    d.a('connect', d.name, dev=False); d.ok('push, without a connection: nothing is left', gone(F + '2'), size(F + '2'))
+    # an app opens on the way: this process is replaced
+    with begun(b'sync:', push(F + '3')), begun(b'exec:cmd package install -S 1000000', b'x' * 300000):
+        d.until(lambda: there() and size(F + '3') == '300000'); d.open(DEV)
+        d.ok('push and install, and another app opens: nothing is left', not there() and gone(F + '3'), f"{there()} {size(F + '3')}")
+    # a session that nobody commits goes with the device; what only looks like one stays
+    n = re.search(r'\[(\d+)\]', d.out('pm install-create'))[1]; d.raw('shell', f'pm install-write -S 1000 {n} a.apk -', input=b'x' * 1000); d.ok('a session', there())
+    d.p.kill(); d.p.wait(); os.makedirs(f'{app}/.in12d'); open(f'{app}/.in12d/0.apk', 'w').close(); open(f'{app}/.info', 'w').close(); d.go()
+    d.eq('what was left when the device ended is gone', there(), ['.info']); os.remove(f'{app}/.info')
+    d.says('install, whole', 0, '^Success$', 'install', '-r', APK['dev']); d.eq('and nothing beside it', there(), []); d.sh(f'rm {F}')
+
+PARTS = (hands, scripts, instrument, shell, installer, pictures, network, halfway, tools)
 def other_dev():
     """The app under its own name, signed with another key"""
     o = f'{HERE}/target/dev2.apk'; b = os.environ.get('ALAT') or os.path.expanduser('~/tinydroid-alat')
