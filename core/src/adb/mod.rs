@@ -30,7 +30,7 @@ pub const HELP: &str = "bantuan";
 #[derive(Default)]
 pub struct Side { pub log: log::Ring, pub said: Vec<(u32, i32, String, String)>, /* what apps have started */ pub jobs: Vec<exec::Proc> }
 
-pub struct Shared { m: Cell<*mut Machine>, vm: Cell<*mut Vm>, /* questions to Java that the process of an app has, else None */ own: RefCell<Option<VecDeque<String>>>, /* nobody waits for the job who could ask Java for it */ loose: Cell<bool>, moved: Cell<bool>, wake: Cell<u64>, shut: RefCell<Vec<i32>>, next: Cell<u32>, leaving: Cell<bool>, /* a job that the process of an app has, but not in its own name: UiAutomation speaks for the shell */ shell: Cell<bool>, /* the job at hand goes on in the next process, with these words */ follow: RefCell<Option<Vec<String>>>, /* bytes that went where nobody waits, since the last turn */ lot: Cell<usize> }
+pub struct Shared { m: Cell<*mut Machine>, vm: Cell<*mut Vm>, /* questions to Java that the process of an app has, else None */ own: RefCell<Option<VecDeque<String>>>, /* nobody waits for the job who could ask Java for it */ loose: Cell<bool>, moved: Cell<bool>, wake: Cell<u64>, shut: RefCell<Vec<i32>>, /* files that did not become whole, and whether they are the system's */ torn: RefCell<Vec<(String, bool)>>, next: Cell<u32>, leaving: Cell<bool>, /* a job that the process of an app has, but not in its own name: UiAutomation speaks for the shell */ shell: Cell<bool>, /* the job at hand goes on in the next process, with these words */ follow: RefCell<Option<Vec<String>>>, /* bytes that went where nobody waits, since the last turn */ lot: Cell<usize> }
 #[derive(Clone)]
 pub struct Cx(Rc<Shared>);
 #[allow(clippy::mut_from_ref)]
@@ -44,6 +44,11 @@ impl Cx {
     pub fn uid(&self) -> u32 { if self.app() { self.vm().ext.uid() } else { SHELL } }
     /// This is done by the system and not by whoever has the shell: files that are closed to him are open for it.
     pub fn system<T>(&self, f: impl FnOnce(&mut Vm) -> T) -> T { let w = self.vm().ext.files.watch.clone(); let was = w.shell.replace(false); let r = f(self.vm()); w.shell.set(was); r }
+    /// What jobs have left behind: open files are closed, and those that did not become whole are removed.
+    fn tidy(&self, vm: &mut Vm) {
+        for fd in self.0.shut.take() { let _ = vm.ext.files.close(fd); }
+        for (p, system) in self.0.torn.take() { let w = vm.ext.files.watch.clone(); let was = w.shell.replace(!system); let _ = vm.ext.files.fs.remove(&p, Some(false)); w.shell.set(was); }
+    }
     /// `run-as`: all of this is done in the name of an app.
     pub async fn named<T>(&self, app: &str, f: impl Future<Output = T>) -> T {
         let mut f = std::pin::pin!(f);
@@ -142,6 +147,16 @@ impl File {
     pub fn close(self) { let _ = self.cx.vm().ext.files.close(self.fd); std::mem::forget(self); }
 }
 
+/// A file that comes piece by piece. A job can end between any two of them, because somebody pressed Ctrl-C or the connection broke, and then nothing
+/// of the job runs any more: if nobody has said `whole` by then, the file is removed.
+pub struct Half { cx: Cx, path: String, system: bool }
+impl Drop for Half { fn drop(&mut self) { if !self.path.is_empty() { self.cx.0.torn.borrow_mut().push((std::mem::take(&mut self.path), self.system)); } } }
+impl Half {
+    /// `system`: the system has made it, and not whoever has the shell
+    pub fn new(cx: &Cx, path: &str, system: bool) -> Half { Half { cx: cx.clone(), path: path.into(), system } }
+    pub fn whole(mut self) -> String { std::mem::take(&mut self.path) }
+}
+
 const CNXN: u32 = 0x4e58_4e43;
 const OPEN: u32 = 0x4e45_504f;
 const OKAY: u32 = 0x5941_4b4f;
@@ -163,7 +178,7 @@ pub struct Conn { cx: Cx, pub out: Vec<u8>, head: Vec<u8>, left: usize, cmd: (u3
 
 impl Conn {
     pub fn new() -> Conn {
-        let s = Shared { m: Cell::new(std::ptr::null_mut()), vm: Cell::new(std::ptr::null_mut()), own: Default::default(), loose: Default::default(), moved: Cell::new(false), wake: Cell::new(u64::MAX), shut: Default::default(), next: Cell::new(0), leaving: Cell::new(false), shell: Cell::new(false), follow: Default::default(), lot: Cell::new(0) };
+        let s = Shared { m: Cell::new(std::ptr::null_mut()), vm: Cell::new(std::ptr::null_mut()), own: Default::default(), loose: Default::default(), moved: Cell::new(false), wake: Cell::new(u64::MAX), shut: Default::default(), torn: Default::default(), next: Cell::new(0), leaving: Cell::new(false), shell: Cell::new(false), follow: Default::default(), lot: Cell::new(0) };
         Conn { cx: Cx(Rc::new(s)), out: vec![], head: vec![], left: 0, cmd: (0, 0, 0), body: vec![], up: false, ver: VERSION, max: 4096, streams: vec![], last: 0, later: vec![], rev: vec![], dead: false }
     }
     /// A connection that another process has made. `s` comes from `state`.
@@ -262,7 +277,7 @@ impl Conn {
             }
             OKAY => if let Some(s) = self.streams.iter_mut().find(|s| s.id == b) { s.busy = false; if s.peer == 0 { s.peer = a; } },
             WRTE => match self.streams.iter_mut().find(|s| s.id == b && !s.over) { Some(s) => s.owe = true, None => self.send(CLSE, 0, a, &[]) },
-            CLSE => if let Some(i) = self.streams.iter().position(|s| s.id == b && !s.over) { let s = &mut self.streams[i]; s.rx.shut.set(true); s.tx.gone.set(true); s.over = true; if !s.door { self.streams.remove(i); } self.send(CLSE, b, a, &[]); },
+            CLSE => if let Some(i) = self.streams.iter().position(|s| s.id == b && !s.over) { let s = &mut self.streams[i]; s.rx.shut.set(true); s.tx.gone.set(true); s.over = true; if !s.door { self.streams.remove(i); /* now: the next message may send the same file again */ self.cx.tidy(&mut m.vm); } self.send(CLSE, b, a, &[]); },
             _ => {}
         }
     }
@@ -302,7 +317,7 @@ impl Conn {
         }
     }
     /// The connection has ended. What it had open is closed.
-    pub fn end(&mut self, m: &mut Machine) { self.unlisten(m); self.streams.clear(); for fd in self.cx.0.shut.take() { let _ = m.vm.ext.files.close(fd); } crate::natives::io::wake_io(&mut m.vm); }
+    pub fn end(&mut self, m: &mut Machine) { self.unlisten(m); self.streams.clear(); self.cx.tidy(&mut m.vm); crate::natives::io::wake_io(&mut m.vm); }
     /// Look after everything that is going on. Returns when to come back, in ns from now, and whether something has moved.
     pub fn run(&mut self, m: &mut Machine) -> (u64, bool) {
         let cx = self.cx.clone();
@@ -332,7 +347,7 @@ impl Conn {
                 if n > 0 { self.send(WRTE, id, peer, &d); cx.moved(); }
                 if end { self.streams.remove(i); self.send(CLSE, id, peer, &[]); cx.moved(); } else { i += 1; }
             }
-            for fd in cx.0.shut.take() { let _ = m.vm.ext.files.close(fd); }
+            cx.tidy(&mut m.vm);
             if !cx.0.moved.get() { break; }
             any = true;
             if !self.hungry() { break; }
@@ -345,7 +360,7 @@ impl Conn {
     pub fn leave(&mut self) { self.cx.0.leaving.set(true); }
     pub fn idle(&self) -> bool { self.streams.iter().all(|s| s.follow.is_some() && s.tx.q.borrow().is_empty()) && self.out.is_empty() }
     /// Cut off what is left.
-    pub fn cut(&mut self) { for s in std::mem::take(&mut self.streams) { if s.follow.is_some() { self.streams.push(s); continue; } let q = std::mem::take(&mut *s.tx.q.borrow_mut()); if !s.busy && !q.is_empty() { let v: Vec<u8> = q.into_iter().collect(); self.send(WRTE, s.id, s.peer, &v[..v.len().min(self.max)]); } self.send(CLSE, s.id, s.peer, &[]); } }
+    pub fn cut(&mut self, m: &mut Machine) { for s in std::mem::take(&mut self.streams) { if s.follow.is_some() { self.streams.push(s); continue; } let q = std::mem::take(&mut *s.tx.q.borrow_mut()); if !s.busy && !q.is_empty() { let v: Vec<u8> = q.into_iter().collect(); self.send(WRTE, s.id, s.peer, &v[..v.len().min(self.max)]); } self.send(CLSE, s.id, s.peer, &[]); } self.cx.tidy(&mut m.vm); }
 }
 impl Default for Conn { fn default() -> Conn { Conn::new() } }
 
@@ -372,7 +387,7 @@ impl Console {
             if self.job.is_none() { let c = self.cx.clone(); let (rx, tx) = (self.rx.clone(), self.tx.clone()); self.job = Some(Box::pin(async move { sh::session(c, &["TERM=xterm".into()], "", rx, tx).await })); }
             if let Some(j) = &mut self.job { if j.as_mut().poll(&mut w).is_ready() { self.job = None; out.extend(self.tx.q.borrow_mut().drain(..)); return (u64::MAX, out, true); } }
             out.extend(self.tx.q.borrow_mut().drain(..));
-            for fd in self.cx.0.shut.take() { let _ = m.vm.ext.files.close(fd); }
+            self.cx.tidy(&mut m.vm);
             if !self.cx.0.moved.get() || out.len() > 64 << 10 { break; }
         }
         let at = self.cx.0.wake.get();

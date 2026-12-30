@@ -250,7 +250,7 @@ pub fn tick(m: &mut Machine) -> u64 {
             p.cx.0.wake.set(u64::MAX);
             let done = p.job.as_mut().map(|j| j.as_mut().poll(&mut w).is_ready());
             if done == Some(true) { p.job = None; }
-            for fd in p.cx.0.shut.take() { let _ = m.vm.ext.files.close(fd); }
+            p.cx.tidy(&mut m.vm);
             if done.is_none() { break; }
             // its ends of the pipes are closed with it
             if p.job.is_none() { p.code.set(p.code.get().or(Some(-TERM))); wake_io(&mut m.vm); rang |= p.native; next = 0; break; }
